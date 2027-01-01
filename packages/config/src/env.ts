@@ -197,6 +197,11 @@ export const env = createEnv({
     // the composite keyring.
     KMS_KEY_ID: z.string().optional(),
 
+    // Optional, dashboard-only credentials for self-hosted DNS setup.
+    DNS_CLOUDFLARE_API_TOKEN: z.string().trim().optional(),
+    DNS_VERCEL_TOKEN: z.string().trim().optional(),
+    DNS_VERCEL_TEAM_ID: z.string().trim().optional(),
+
     // BYO-SES for self-host; cloud uses the platform account. AWS_REGION is
     // the KMS and SQS client region and the one-region alias of AWS_REGIONS;
     // read the SES regions through servedRegions(), never from either directly.

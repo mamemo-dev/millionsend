@@ -425,6 +425,7 @@
       "api_key_created": "Created API key",
       "api_key_revoked": "Revoked API key",
       "api_key_renamed": "Renamed API key",
+      "domain_dns_configured": "Configured sending DNS",
       "domain_created": "Added domain",
       "domain_verified": "Verified domain",
       "domain_deleted": "Deleted domain",

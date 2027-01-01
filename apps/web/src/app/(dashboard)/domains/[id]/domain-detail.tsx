@@ -45,6 +45,7 @@ import { receivingSubdomain } from "@/lib/zone";
 import { type DomainStatus, DomainStatusBadge, displayDomainStatus } from "../domain-status";
 import { RegionLabel } from "../region-label";
 import { useTrackingToggle } from "../use-tracking-toggle";
+import { DnsSetup } from "./dns-setup";
 import { LimitSection, LimitWaitingBanner } from "./limit-section";
 import { ConfigSection } from "./parts";
 import { WarmupStatus, WarmupTab } from "./warmup-tab";
@@ -971,13 +972,27 @@ export function DomainDetail({ id }: { id: string }) {
         </div>
       ) : (
         <section style={{ marginTop: 24, maxWidth: 1000 }}>
-          {status !== "verified" ? (
-            <h2 className="ms-display" style={{ fontSize: 22, margin: 0, color: "var(--ms-bone)" }}>
-              {provider
-                ? t("detail.recordsHeading", { provider: provider.name })
-                : t("detail.recordsHeadingGeneric")}
-            </h2>
-          ) : null}
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+            }}
+          >
+            {status !== "verified" ? (
+              <h2
+                className="ms-display"
+                style={{ fontSize: 22, margin: 0, color: "var(--ms-bone)" }}
+              >
+                {provider
+                  ? t("detail.recordsHeading", { provider: provider.name })
+                  : t("detail.recordsHeadingGeneric")}
+              </h2>
+            ) : null}
+            {admin && records.data?.canSetupDns && <DnsSetup key={id} id={id} onCheck={runCheck} />}
+          </div>
 
           {records.isError ? (
             <div style={{ display: "flex", gap: 14, alignItems: "center", marginTop: 20 }}>

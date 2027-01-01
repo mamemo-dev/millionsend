@@ -83,7 +83,10 @@ import { z } from "zod";
 import { isUniqueViolation } from "@/lib/db-errors";
 import { recordAudit } from "../audit";
 import { resolveBaseUrl } from "../auth";
+import { configuredProvider } from "../dns-providers";
+import { prepareDns, resolveZone } from "../dns-setup";
 import { catchAllAllowed, inboxDeps, userActor } from "../inboxes";
+import { isInstanceOperator } from "../instance-operator";
 import { enqueueDomainAge } from "../queue";
 import { tooManyRequests } from "../retry-after";
 import { assertTeamNotSuspended } from "../suspension-lock";
@@ -163,28 +166,6 @@ export function providerFromNs(hosts: string[]): DnsProvider | null {
     for (const [suffix, name, url] of NS_PROVIDERS) {
       if (lower.includes(suffix)) return url ? { name, url } : { name };
     }
-  }
-  return null;
-}
-
-/**
- * NS records live at the zone apex, not the sending subdomain: walk up the
- * labels and take the deepest zone cut that answers. Best-effort — any DNS
- * failure means "provider unknown", never a query error.
- */
-async function detectProvider(
-  resolve: DomainsSesDeps["resolveNs"],
-  domain: string,
-): Promise<DnsProvider | null> {
-  let labels = domain.split(".");
-  while (labels.length >= 2) {
-    try {
-      const hosts = await resolve(labels.join("."));
-      if (hosts.length > 0) return providerFromNs(hosts);
-    } catch {
-      // NODATA/NXDOMAIN at this depth — try the parent zone.
-    }
-    labels = labels.slice(1);
   }
   return null;
 }
@@ -310,6 +291,15 @@ export function createDomainsRouter(deps: DomainsSesDeps = defaultSesDeps) {
   // team so one tenant cannot burn the account's CreateEmailIdentity
   // throttle for everyone. Each call passes its plan's cap.
   const createLimited = createFixedWindowLimiter(DOMAIN_CREATES_PER_HOUR.free, 3_600_000);
+  const dnsProcedure = adminProcedure
+    .input(z.object({ id: z.uuid() }))
+    .use(async ({ ctx, next }) => {
+      if (env.IS_CLOUD || !(await isInstanceOperator(ctx.db, ctx.session.user.id))) {
+        throw new TRPCError({ code: "FORBIDDEN" });
+      }
+      await assertTeamNotSuspended(ctx.db, ctx.teamId, "unavailable");
+      return next();
+    });
   return router({
     list: teamProcedure.query(async ({ ctx }) => {
       const rows = await ctx.db
@@ -542,6 +532,38 @@ export function createDomainsRouter(deps: DomainsSesDeps = defaultSesDeps) {
         return { id: created.id };
       }),
 
+    previewDns: dnsProcedure.mutation(async ({ ctx, input }) => {
+      const domain = await requireDomain(ctx.db, ctx.teamId, input.id);
+      return (await prepareDns(domain, deps)).preview;
+    }),
+
+    applyDns: dnsProcedure
+      .input(z.object({ revision: z.string().length(64) }))
+      .mutation(async ({ ctx, input }) => {
+        // Serialize confirmations for this domain across dashboard replicas.
+        // Rebuild the preview under the lock, never accept DNS fields from the caller.
+        const result = await ctx.db.transaction(async (tx) => {
+          const [domain] = await tx
+            .select()
+            .from(schema.domains)
+            .where(and(eq(schema.domains.id, input.id), eq(schema.domains.teamId, ctx.teamId)))
+            .for("update");
+          if (!domain) throw new TRPCError({ code: "NOT_FOUND" });
+          const setup = await prepareDns(domain, deps);
+          return {
+            name: domain.name,
+            provider: setup.preview.provider,
+            ...(await setup.apply(input.revision)),
+          };
+        });
+        await recordAudit(ctx, {
+          action: "domain.dns_configured",
+          target: { type: "domain", id: input.id },
+          metadata: result,
+        });
+        return result;
+      }),
+
     records: teamProcedure.input(z.object({ id: z.uuid() })).query(async ({ ctx, input }) => {
       const domain = await requireDomain(ctx.db, ctx.teamId, input.id);
       // The DKIM TXT derives from the stored selector + public key (BYODKIM
@@ -552,9 +574,9 @@ export function createDomainsRouter(deps: DomainsSesDeps = defaultSesDeps) {
       // fallback the verify pass applies, so a refresh agrees with the check.
       const resolver = deps.dns ?? nodeDnsResolver;
       const tracking = trackingCname(domain);
-      const [verification, provider, dmarc, trackingLive, receiving] = await Promise.all([
+      const [verification, authority, dmarc, trackingLive, receiving] = await Promise.all([
         getDomainVerification(deps.clientForRegion(domain.region), { domain: domain.name }),
-        detectProvider(deps.resolveNs, domain.name),
+        resolveZone(domain.name, deps.resolveNs).catch(() => null),
         lookupDmarc(domain.name, registrableDomain(domain.name), resolver),
         tracking ? checkDnsRecords([tracking], resolver).then(([status]) => status) : undefined,
         liveReceivingRecords(domain, resolver),
@@ -563,7 +585,10 @@ export function createDomainsRouter(deps: DomainsSesDeps = defaultSesDeps) {
       // read verified while sends still ship untracked.
       if (trackingLive === "found") await clearTrackingClock(ctx.db, domain);
       return {
-        provider,
+        provider: authority ? providerFromNs(authority.hosts) : null,
+        canSetupDns:
+          !!configuredProvider(authority?.hosts) &&
+          (await isInstanceOperator(ctx.db, ctx.session.user.id)),
         records: [
           ...dnsChecklist({
             domain,

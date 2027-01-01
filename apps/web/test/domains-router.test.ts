@@ -1702,3 +1702,224 @@ describe("domain warm-up", () => {
     expect((await caller.domains.warmup({ id })).health).toBeNull();
   });
 });
+
+describe("self-hosted DNS setup", () => {
+  const name = "news.example.com";
+  const vercel = ["ns1.vercel-dns.com", "ns2.vercel-dns.com"];
+  const cloudflare = ["chad.ns.cloudflare.com.", "LILY.NS.CLOUDFLARE.COM"];
+  const createInstanceOperator = () =>
+    db.insert(schema.user).values({ id: "u1", name: "u1", email: "u1@example.com" });
+
+  async function setup(hosts: string[], dns?: Partial<DnsResolver>) {
+    const teamId = await createTeam(db);
+    const { deps } = fakeSes({ dns: dns ?? {} });
+    deps.resolveNs = async (host) => (host === "example.com" ? hosts : []);
+    const caller = callerFor(teamId, deps);
+    const input = await caller.domains.create({ name, region: "us-east-1" });
+    return { caller, input, teamId, deps };
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps shared credentials behind both operator and team admin rights, scoped to this team", async () => {
+    vi.stubEnv("DNS_VERCEL_TOKEN", "test-token");
+    const { caller, input, teamId, deps } = await setup(vercel);
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    expect((await caller.domains.records(input)).canSetupDns).toBe(false);
+    await expect(caller.domains.previewDns(input)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await createInstanceOperator();
+    expect((await caller.domains.records(input)).canSetupDns).toBe(true);
+    const write = { ...input, revision: "0".repeat(64) };
+    await expect(callerFor(teamId, deps, "member").domains.applyDns(write)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    const other = callerFor(await createTeam(db, "other"), deps);
+    await expect(other.domains.applyDns(write)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    vi.stubEnv("IS_CLOUD", "true");
+    await expect(caller.domains.applyDns(write)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses ambiguous, spoofed or unavailable authorities and unconfigured tokens", async () => {
+    await createInstanceOperator();
+    const { caller, input, deps } = await setup(vercel);
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    await expect(caller.domains.previewDns(input)).rejects.toMatchObject({ code: "BAD_GATEWAY" });
+    vi.stubEnv("DNS_VERCEL_TOKEN", "test-token");
+    for (const hosts of [[...vercel, ...cloudflare], ["ns1.vercel-dns.com.example.net"]]) {
+      deps.resolveNs = async () => hosts;
+      expect((await caller.domains.records(input)).canSetupDns).toBe(false);
+      await expect(caller.domains.previewDns(input)).rejects.toMatchObject({ code: "BAD_GATEWAY" });
+    }
+    deps.resolveNs = async (host) => {
+      if (host === name) throw Object.assign(new Error(), { code: "ESERVFAIL" });
+      return vercel;
+    };
+    await expect(caller.domains.previewDns(input)).rejects.toMatchObject({ code: "BAD_GATEWAY" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("reads every Vercel page, preserves inherited DMARC and rejects changes after preview", async () => {
+    await createInstanceOperator();
+    vi.stubEnv("DNS_VERCEL_TOKEN", "test-token");
+    vi.stubEnv("DNS_VERCEL_TEAM_ID", "team_dns");
+    const { caller, input } = await setup(vercel, {
+      resolveTxt: async (host) => (host === "_dmarc.example.com" ? [["v=DMARC1; p=reject;"]] : []),
+    });
+    const writes: unknown[] = [];
+    let conflict = false;
+    vi.stubGlobal("fetch", async (url: URL, init: RequestInit) => {
+      expect(url.searchParams.get("teamId")).toBe("team_dns");
+      expect(url.origin).toBe("https://api.vercel.com");
+      if (init.method === "POST") {
+        expect(url.pathname).toBe("/v2/domains/example.com/records");
+        writes.push(JSON.parse(String(init.body)));
+        return Response.json({ uid: "created" });
+      }
+      expect(url.pathname).toBe("/v5/domains/example.com/records");
+      if (!url.searchParams.has("until"))
+        return Response.json({ records: [], pagination: { next: 42 } });
+      return Response.json({
+        records: [
+          {
+            name: "send.news",
+            type: "TXT",
+            value: conflict ? "v=spf1 -all" : "v=spf1 include:amazonses.com ~all",
+          },
+        ],
+        pagination: { next: null },
+      });
+    });
+    const plan = await caller.domains.previewDns(input);
+    expect(plan.records.map((r) => r.action)).toEqual(["create", "create", "keep", "keep"]);
+    conflict = true;
+    const updated = await caller.domains.previewDns(input);
+    expect(updated.records[2]?.action).toBe("conflict");
+    await expect(
+      caller.domains.applyDns({ ...input, revision: updated.revision }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(writes).toEqual([]);
+    conflict = false;
+    await expect(
+      caller.domains.applyDns({ ...input, revision: "0".repeat(64) }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(writes).toEqual([]);
+    await caller.domains.applyDns({ ...input, revision: plan.revision });
+    expect(writes).toEqual([
+      expect.objectContaining({
+        name: "millionsend._domainkey.news",
+        type: "TXT",
+        value: expect.stringMatching(/^v=DKIM1/),
+      }),
+      expect.objectContaining({
+        name: "send.news",
+        type: "MX",
+        mxPriority: 10,
+        value: "feedback-smtp.us-east-1.amazonses.com",
+      }),
+    ]);
+  });
+
+  it("recognizes an inline Vercel MX priority and preserves an intermediate DMARC policy", async () => {
+    await createInstanceOperator();
+    vi.stubEnv("DNS_VERCEL_TOKEN", "test-token");
+    const { caller } = await setup(vercel, {
+      resolveTxt: async (host) =>
+        host === "_dmarc.news.example.com" ? [["v=DMARC1; p=reject; psd=n"]] : [],
+    });
+    const nested = await caller.domains.create({
+      name: "eu.news.example.com",
+      region: "us-east-1",
+    });
+    vi.stubGlobal("fetch", async () =>
+      Response.json({
+        records: [
+          { name: "send.eu.news", type: "MX", value: "10 feedback-smtp.us-east-1.amazonses.com." },
+        ],
+      }),
+    );
+    const plan = await caller.domains.previewDns(nested);
+    expect(plan.records.map((r) => r.action)).toEqual(["create", "keep", "create", "keep"]);
+    expect(plan.dmarc).toMatchObject({ name: "_dmarc.news.example.com", policy: "reject" });
+  });
+
+  it("does not shadow a wildcard mail exchange or take over an address-only host", async () => {
+    await createInstanceOperator();
+    vi.stubEnv("DNS_VERCEL_TOKEN", "test-token");
+    let wildcard = true;
+    const { caller, input } = await setup(vercel, {
+      resolveMx: async () => (wildcard ? [{ exchange: "mail.example.net", priority: 10 }] : []),
+    });
+    let writes = 0;
+    vi.stubGlobal("fetch", async (_url: URL, init: RequestInit) => {
+      if (init.method === "POST") writes++;
+      return Response.json({
+        records: wildcard ? [] : [{ name: "send.news", type: "AAAA", value: "2001:db8::1" }],
+      });
+    });
+    for (const useWildcard of [true, false]) {
+      wildcard = useWildcard;
+      const plan = await caller.domains.previewDns(input);
+      expect(plan.records.find((row) => row.type === "MX")?.action).toBe("conflict");
+      await expect(
+        caller.domains.applyDns({ ...input, revision: plan.revision }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+    }
+    expect(writes).toBe(0);
+  });
+
+  it("resumes a partial Cloudflare write without duplicating split TXT records or touching receiving MX", async () => {
+    await createInstanceOperator();
+    vi.stubEnv("DNS_CLOUDFLARE_API_TOKEN", "test-token");
+    const { caller, input } = await setup(cloudflare);
+    const records: { name: string; type: string; content: string; priority?: number }[] = [];
+    let fail = true;
+    vi.stubGlobal("fetch", async (url: URL, init: RequestInit) => {
+      expect(init.redirect).toBe("error");
+      expect(url.origin).toBe("https://api.cloudflare.com");
+      if (url.pathname === "/client/v4/zones") {
+        expect(url.searchParams.get("name")).toBe("example.com");
+        return Response.json({ success: true, result: [{ name: "example.com", id: "abc" }] });
+      }
+      expect(url.pathname).toBe("/client/v4/zones/abc/dns_records");
+      if (init.method === "POST") {
+        if (fail && records.length === 1)
+          return new Response("sensitive provider error", { status: 403 });
+        records.push(JSON.parse(String(init.body)));
+        return Response.json({ success: true });
+      }
+      const result = records.filter((r) => r.name === url.searchParams.get("name"));
+      return Response.json({ success: true, result, result_info: { total_pages: 1 } });
+    });
+    records.push({ name: "_domainkey.news.example.com", type: "NS", content: "ns.example.net" });
+    const delegated = await caller.domains.previewDns(input);
+    expect(delegated.records[0]?.action).toBe("conflict");
+    records.pop();
+    const run = async () => {
+      const { revision } = await caller.domains.previewDns(input);
+      return caller.domains.applyDns({ ...input, revision });
+    };
+    expect(await run()).toMatchObject({
+      complete: false,
+      created: ["TXT millionsend._domainkey.news.example.com"],
+    });
+    expect(records[0]?.content).toMatch(/^".{255}" ".+"$/);
+    fail = false;
+    expect((await run()).created).toHaveLength(3);
+    expect((await run()).created).toEqual([]);
+    expect(records).toHaveLength(4);
+    expect(records.filter((r) => r.type === "MX")).toEqual([
+      expect.objectContaining({ name: "send.news.example.com", priority: 10 }),
+    ]);
+    expect(records[3]?.content).toBe('"v=DMARC1; p=none;"');
+    const audit = await db
+      .select()
+      .from(schema.auditLog)
+      .where(eq(schema.auditLog.action, "domain.dns_configured"));
+    expect(audit.some((entry) => entry.data?.complete === false)).toBe(true);
+  });
+});

@@ -178,6 +178,11 @@ APP_BASE_URL=http://localhost:3000
 # URL; the api still listens on PORT.
 # PUBLIC_API_URL=
 
+# Optional self-hosted DNS setup. Set on the dashboard only, see DNS_SETUP.md.
+# DNS_CLOUDFLARE_API_TOKEN=
+# DNS_VERCEL_TOKEN=
+# DNS_VERCEL_TEAM_ID=
+
 # --- AWS SES (bring your own account) ---
 
 # IAM credentials with ses:SendEmail / ses:SendRawEmail. Omit to use the
