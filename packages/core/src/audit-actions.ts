@@ -4,6 +4,7 @@ export const AUDIT_ACTIONS = [
   "api_key.revoked",
   "api_key.renamed",
   "domain.created",
+  "domain.dns_configured",
   "domain.verified",
   "domain.deleted",
   "domain.receiving_enabled",

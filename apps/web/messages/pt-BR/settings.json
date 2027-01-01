@@ -425,6 +425,7 @@
       "api_key_created": "Criou chave de API",
       "api_key_revoked": "Revogou chave de API",
       "api_key_renamed": "Renomeou chave de API",
+      "domain_dns_configured": "Configurou o DNS de envio",
       "domain_created": "Adicionou domínio",
       "domain_verified": "Verificou domínio",
       "domain_deleted": "Excluiu domínio",

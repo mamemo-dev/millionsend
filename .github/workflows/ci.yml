@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 env:
-  APP_IMAGE: ghcr.io/millionsend/millionsend
-  BACKUP_IMAGE: ghcr.io/millionsend/backup
+  APP_IMAGE: ghcr.io/${{ github.repository_owner }}/millionsend
+  BACKUP_IMAGE: ghcr.io/${{ github.repository_owner }}/backup
 
 # A newer push supersedes a PR's run, but never an in-flight publish on main:
 # cancelling one would leave the moving tags pointing at an older build.
@@ -294,4 +294,4 @@ jobs:
           V=${GITHUB_REF_NAME#v}
           helm package deploy/helm/millionsend --version "$V" --app-version "$V"
           helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GITHUB_TOKEN"
-          helm push "millionsend-$V.tgz" oci://ghcr.io/millionsend/charts
+          helm push "millionsend-$V.tgz" oci://ghcr.io/${{ github.repository_owner }}/charts
